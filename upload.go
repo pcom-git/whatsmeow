@@ -13,7 +13,6 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"go.mau.fi/util/random"
 
@@ -35,10 +35,10 @@ type UploadResponse struct {
 	Handle     string `json:"handle"`
 	ObjectID   string `json:"object_id"`
 
-	MediaKey      []byte `json:"-"`
-	FileEncSHA256 []byte `json:"-"`
-	FileSHA256    []byte `json:"-"`
-	FileLength    uint64 `json:"-"`
+	MediaKey      []byte `json:"media_key"`
+	FileEncSHA256 []byte `json:"file_enc_sha256"`
+	FileSHA256    []byte `json:"file_sha256"`
+	FileLength    uint64 `json:"file_length"`
 
 	StreamingSidecar []byte `json:"-"`
 }
@@ -279,30 +279,7 @@ func (cli *Client) rawUpload(ctx context.Context, dataToUpload io.Reader, upload
 		RawQuery: q.Encode(),
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL.String(), dataToUpload)
-	if err != nil {
-		return fmt.Errorf("failed to prepare request: %w", err)
-	}
-
-	req.ContentLength = int64(uploadSize)
-	req.Header.Set("Origin", cli.getMediaOrigin())
-	req.Header.Set("Referer", cli.getMediaOrigin()+"/")
-	if userAgent := cli.getUserAgent(); userAgent != "" {
-		req.Header.Set("User-Agent", userAgent)
-	}
-
-	httpResp, err := cli.mediaHTTP.Do(req)
-	if err != nil {
-		err = fmt.Errorf("failed to execute request: %w", err)
-	} else if httpResp.StatusCode != http.StatusOK {
-		err = fmt.Errorf("upload failed with status code %d", httpResp.StatusCode)
-	} else if err = json.NewDecoder(httpResp.Body).Decode(&resp); err != nil {
-		err = fmt.Errorf("failed to parse upload response: %w", err)
-	}
-	if httpResp != nil {
-		_ = httpResp.Body.Close()
-	}
-	return err
+	return cli.uploadHTTPWithRetry(ctx, uploadURL.String(), dataToUpload, uploadSize, appInfo, resp, []time.Duration{time.Second, 3 * time.Second})
 }
 
 // DeleteMedia deletes the media at the given direct path from WhatsApp servers.
