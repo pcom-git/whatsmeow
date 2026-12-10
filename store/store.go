@@ -75,6 +75,15 @@ type PreKeySyncStore interface {
 	ClearPreKeys(ctx context.Context) error
 }
 
+// PreKeyPruneStore is an optional extension for deleting previously observed
+// uploaded ordinary prekeys after a confirmed server inventory check.
+type PreKeyPruneStore interface {
+	UploadedPreKeyFingerprints(ctx context.Context) (map[uint32][32]byte, error)
+	// PruneUploadedPreKeys only deletes listed IDs whose uploaded key still
+	// matches the fingerprint returned by UploadedPreKeyFingerprints.
+	PruneUploadedPreKeys(ctx context.Context, candidates map[uint32][32]byte) error
+}
+
 type SenderKeyStore interface {
 	PutSenderKey(ctx context.Context, group, user string, session []byte) error
 	GetSenderKey(ctx context.Context, group, user string) ([]byte, error)

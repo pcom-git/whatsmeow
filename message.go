@@ -343,8 +343,8 @@ func (cli *Client) decryptMessages(ctx context.Context, info *types.MessageInfo,
 			cli.sendAck(ctx, node, 0)
 		}
 	}()
-	unavailableNode, ok := node.GetOptionalChildByTag("unavailable")
-	if ok && len(node.GetChildrenByTag("enc")) == 0 {
+	unavailableNode, hasUnavailable := node.GetOptionalChildByTag("unavailable")
+	if hasUnavailable && len(node.GetChildrenByTag("enc")) == 0 {
 		uType := events.UnavailableType(unavailableNode.AttrGetter().String("type"))
 		cli.Log.Warnf("Unavailable message %s from %s (type: %q)", info.ID, info.SourceString(), uType)
 		handlerFailed := cli.dispatchMessageEvent(&events.UndecryptableMessage{Info: *info, IsUnavailable: true, UnavailableType: uType})
@@ -464,6 +464,9 @@ func (cli *Client) decryptMessages(ctx context.Context, info *types.MessageInfo,
 			cli.Log.Warnf("Error decrypting message %s from %s: %v", info.ID, info.SourceString(), err)
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrEventBufferDB) {
 				return
+			}
+			if !hasUnavailable && (encType == "msg" || encType == "pkmsg") {
+				cli.rememberFailedMessageTime(info, child.AttrGetter())
 			}
 			isUnavailable := encType == "skmsg" && !containsDirectMsg && errors.Is(err, signalerror.ErrNoSenderKeyForUser)
 			decryptFail := ag.OptionalString("decrypt-fail")
@@ -1377,8 +1380,9 @@ func (cli *Client) handleDecryptedMessage(ctx context.Context, info *types.Messa
 	if !ok {
 		return true
 	}
-	evt := &events.Message{Info: *info, RawMessage: msg, RetryCount: retryCount}
-	return cli.dispatchMessageEvent(evt.UnwrapRaw())
+	evt := (&events.Message{Info: *info, RawMessage: msg, RetryCount: retryCount}).UnwrapRaw()
+	cli.restoreRetriedMessageTime(evt)
+	return cli.dispatchMessageEvent(evt)
 }
 
 // SendProtocolMessageReceipt sends a receipt for a protocol message back to the phone.

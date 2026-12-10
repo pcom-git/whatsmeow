@@ -132,6 +132,7 @@ type Client struct {
 	preKeyReplenishPending bool
 	preKeyRecoveryActive   bool
 	preKeyRecoveryID       uint64
+	preKeyPrune            preKeyPruneState
 
 	mediaConnCache *MediaConn
 	mediaConnLock  sync.Mutex
@@ -156,6 +157,8 @@ type Client struct {
 	messageRetriesLock sync.Mutex
 	retryLocks         [retryLockCount]sync.Mutex
 	retrySema          *semaphore.Weighted
+
+	originalMessageTimes originalMessageTimeCache
 
 	incomingRetryRequestCounter     map[incomingRetryKey]int
 	incomingRetryRequestCounterLock sync.Mutex

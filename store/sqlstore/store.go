@@ -10,6 +10,7 @@ package sqlstore
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
@@ -70,6 +71,7 @@ func NewSQLStore(c *Container, jid types.JID) *SQLStore {
 
 var _ store.AllSessionSpecificStores = (*SQLStore)(nil)
 var _ store.PreKeySyncStore = (*SQLStore)(nil)
+var _ store.PreKeyPruneStore = (*SQLStore)(nil)
 
 const (
 	putIdentityQuery = `
@@ -573,6 +575,85 @@ func (s *SQLStore) UploadedPreKeyIDs(ctx context.Context) ([]uint32, error) {
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
+}
+
+const (
+	getUploadedPreKeysQuery           = "SELECT key_id, key FROM whatsmeow_pre_keys WHERE jid=$1 AND uploaded=true AND key_id BETWEEN $2 AND $3"
+	getUploadedPreKeyQuery            = "SELECT key FROM whatsmeow_pre_keys WHERE jid=$1 AND key_id=$2 AND uploaded=true"
+	deleteMatchingUploadedPreKeyQuery = "DELETE FROM whatsmeow_pre_keys WHERE jid=$1 AND key_id=$2 AND uploaded=true AND key=$3"
+)
+
+// Keep the raw comparison value out of structured query argument logs while
+// still allowing database/sql to pass it to the driver.
+type preKeyMatch struct{ key []byte }
+
+func (match preKeyMatch) Value() (driver.Value, error) {
+	return match.key, nil
+}
+
+func uploadedPreKeyFingerprint(priv []byte) ([32]byte, error) {
+	if len(priv) != 32 {
+		return [32]byte{}, ErrInvalidLength
+	}
+	pub := keys.NewKeyPairFromPrivateKey(*(*[32]byte)(priv)).Pub
+	return sha256.Sum256(pub[:]), nil
+}
+
+func (s *SQLStore) UploadedPreKeyFingerprints(ctx context.Context) (map[uint32][32]byte, error) {
+	rows, err := s.db.Query(ctx, getUploadedPreKeysQuery, s.JID, preKeyServerIDMin, preKeyServerIDMax)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	fingerprints := make(map[uint32][32]byte)
+	for rows.Next() {
+		var id uint32
+		var priv []byte
+		if err := rows.Scan(&id, &priv); err != nil {
+			return nil, err
+		}
+		fingerprint, err := uploadedPreKeyFingerprint(priv)
+		if err != nil {
+			return nil, err
+		}
+		fingerprints[id] = fingerprint
+	}
+	return fingerprints, rows.Err()
+}
+
+func (s *SQLStore) PruneUploadedPreKeys(ctx context.Context, candidates map[uint32][32]byte) error {
+	if len(candidates) == 0 {
+		return nil
+	}
+	s.preKeyLock.Lock()
+	defer s.preKeyLock.Unlock()
+	return s.db.DoTxn(ctx, nil, func(ctx context.Context) error {
+		for id, expected := range candidates {
+			if id < preKeyServerIDMin || id > preKeyServerIDMax {
+				continue
+			}
+			var priv []byte
+			err := s.db.QueryRow(ctx, getUploadedPreKeyQuery, s.JID, id).Scan(&priv)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			} else if err != nil {
+				return err
+			}
+			fingerprint, err := uploadedPreKeyFingerprint(priv)
+			if err != nil {
+				return err
+			}
+			if fingerprint != expected {
+				continue
+			}
+			// The comparison also guards against replacement between the read
+			// and delete by a different store instance using the same device.
+			if _, err := s.db.Exec(ctx, deleteMatchingUploadedPreKeyQuery, s.JID, id, preKeyMatch{key: priv}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *SQLStore) PreKeyIDs(ctx context.Context) ([]uint32, error) {

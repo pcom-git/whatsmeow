@@ -121,3 +121,8 @@ func (ns *NoiseSocket) receiveEncryptedFrame(ctx context.Context, ciphertext []b
 func (ns *NoiseSocket) IsConnected() bool {
 	return ns.fs.IsConnected()
 }
+
+// Context is canceled when this connection closes.
+func (ns *NoiseSocket) Context() context.Context {
+	return ns.fs.Context()
+}

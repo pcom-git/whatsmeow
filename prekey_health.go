@@ -289,40 +289,6 @@ func (cli *Client) preKeyDigestProblem(ctx context.Context, digest *serverPreKey
 	return "", nil
 }
 
-func (cli *Client) preKeyInventoryStatus(ctx context.Context, digest *serverPreKeyDigest) (problem string, prune bool, err error) {
-	problem, err = cli.preKeyDigestProblem(ctx, digest)
-	if err != nil || problem != "" {
-		return problem, false, err
-	}
-	syncStore, ok := cli.Store.PreKeys.(store.PreKeySyncStore)
-	if !ok {
-		return "", false, nil
-	}
-	localIDs, err := syncStore.PreKeyIDs(ctx)
-	if err != nil {
-		return "", false, fmt.Errorf("failed to read local prekey inventory: %w", err)
-	}
-	serverIDs := make(map[uint32]bool, len(digest.PreKeyIDs))
-	for _, id := range digest.PreKeyIDs {
-		serverIDs[id] = true
-	}
-	intersection := 0
-	for _, id := range localIDs {
-		if id < store.PreKeyServerIDMin || id > store.PreKeyServerIDMax {
-			return "", false, fmt.Errorf("invalid local server prekey ID %d", id)
-		}
-		if serverIDs[id] {
-			intersection++
-		} else {
-			prune = true
-		}
-	}
-	if intersection == 0 && (len(localIDs) > 0 || len(digest.PreKeyIDs) > 0) {
-		return "local and server prekey inventories have no intersection", false, nil
-	}
-	return "", prune, nil
-}
-
 func (cli *Client) checkAndSyncPreKeys(ctx context.Context, query preKeyQuery) error {
 	if err := validateLocalPreKeys(cli.Store); err != nil {
 		return err
@@ -331,6 +297,7 @@ func (cli *Client) checkAndSyncPreKeys(ctx context.Context, query preKeyQuery) e
 		return err
 	}
 	defer cli.uploadPreKeysLock.Unlock()
+	connection := cli.preKeySocket()
 	digest, err := getServerPreKeyDigest(ctx, query)
 	if err != nil {
 		// Unsupported or malformed digests never authorize a remote reset.
@@ -357,18 +324,18 @@ func (cli *Client) checkAndSyncPreKeys(ctx context.Context, query preKeyQuery) e
 		cli.preKeyReplenishPending = false
 		return err
 	}
-	problem, prune, err := cli.preKeyInventoryStatus(ctx, digest)
+	problem, err := cli.preKeyDigestProblem(ctx, digest)
 	if err != nil {
 		return err
 	}
-	if problem != "" || prune {
+	if problem != "" {
 		// A concurrent decryption may just have consumed a key in the first
 		// snapshot. Require a fresh, valid snapshot before resetting anything.
 		digest, err = getServerPreKeyDigest(ctx, query)
 		if err != nil {
 			return fmt.Errorf("failed to confirm prekey inconsistency: %w", err)
 		}
-		problem, prune, err = cli.preKeyInventoryStatus(ctx, digest)
+		problem, err = cli.preKeyDigestProblem(ctx, digest)
 		if err != nil {
 			return err
 		}
@@ -377,18 +344,11 @@ func (cli *Client) checkAndSyncPreKeys(ctx context.Context, query preKeyQuery) e
 		}
 	}
 	if syncStore, ok := cli.Store.PreKeys.(store.PreKeySyncStore); ok {
-		if prune {
-			err = syncStore.SyncUploadedPreKeyIDs(ctx, digest.PreKeyIDs)
-		} else {
-			err = syncStore.MarkPreKeysAsUploadedIDs(ctx, digest.PreKeyIDs)
-		}
-		if err != nil {
+		if err = syncStore.MarkPreKeysAsUploadedIDs(ctx, digest.PreKeyIDs); err != nil {
 			return fmt.Errorf("failed to reconcile prekey upload status: %w", err)
 		}
-		if prune {
-			cli.Log.Infof("Removed local prekeys absent from the confirmed server inventory")
-		}
 	}
+	cli.observePreKeyPrune(ctx, connection, digest.PreKeyIDs)
 	if len(digest.PreKeyIDs) < MinPreKeyCount {
 		cli.preKeyReplenishPending = true
 		if err = cli.uploadPreKeysLocked(ctx, false, true, query); err != nil {
@@ -413,6 +373,7 @@ func (cli *Client) repairServerPreKeys(ctx context.Context, query preKeyQuery, r
 	if !ok {
 		return fmt.Errorf("cannot repair %s: prekey store does not implement store.PreKeySyncStore", reason)
 	}
+	cli.cancelPreKeyPrune()
 	cli.preKeyRepairPending = true
 	cli.Log.Warnf("Resetting server and local prekeys after confirmed %s", reason)
 	_, err := query(ctx, infoQuery{
@@ -458,9 +419,7 @@ func (cli *Client) verifyServerPreKeys(ctx context.Context, query preKeyQuery) e
 		return fmt.Errorf("prekey repair verification found insufficient server keys: %d", len(digest.PreKeyIDs))
 	}
 	if syncStore, ok := cli.Store.PreKeys.(store.PreKeySyncStore); ok {
-		// Verification is a single snapshot, and keys may have been distributed
-		// since this upload. Only confirm flags here; destructive pruning belongs
-		// to the separately confirmed health-check reconciliation above.
+		// Verification only confirms keys still listed after the upload.
 		return syncStore.MarkPreKeysAsUploadedIDs(ctx, digest.PreKeyIDs)
 	}
 	return nil
