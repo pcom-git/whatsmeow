@@ -27,7 +27,6 @@ import (
 	"go.mau.fi/libsignal/signalerror"
 	"go.mau.fi/libsignal/state/record"
 	"go.mau.fi/util/random"
-	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
 	"go.mau.fi/whatsmeow/appstate"
@@ -836,6 +835,11 @@ func (cli *Client) handleHistorySyncNotificationLoop() {
 
 		// Check in case something new appeared in the channel between the loop stopping
 		// and the atomic variable being updated. If yes, restart the loop.
+		select {
+		case <-cli.historySyncDone():
+			return
+		default:
+		}
 		if len(cli.historySyncNotifications) > 0 && cli.historySyncHandlerStarted.CompareAndSwap(false, true) {
 			cli.Log.Warnf("New history sync notifications appeared after loop stopped, restarting loop...")
 			go cli.handleHistorySyncNotificationLoop()
@@ -844,20 +848,47 @@ func (cli *Client) handleHistorySyncNotificationLoop() {
 	ctx := cli.BackgroundEventCtx
 	for {
 		select {
+		case <-cli.historySyncDone():
+			return
 		case notif := <-cli.historySyncNotifications:
-			blob, err := cli.DownloadHistorySync(ctx, notif, false)
-			if err != nil {
-				cli.Log.Errorf("Failed to download history sync: %v", err)
-			} else {
-				cli.dispatchEvent(&events.HistorySync{Data: blob, Notification: notif})
-				err = cli.DeleteMedia(ctx, MediaHistory, notif.GetDirectPath(), notif.GetFileEncSHA256(), notif.GetEncHandle())
-				if err != nil {
-					cli.Log.Warnf("Failed to delete history sync media from server: %v", err)
-				}
-			}
+			cli.handleHistorySyncNotification(ctx, notif)
 		case <-time.After(1 * time.Minute):
 			return
 		}
+	}
+}
+
+func (cli *Client) handleHistorySyncNotification(ctx context.Context, notif *waE2E.HistorySyncNotification) {
+	window := cli.historySyncWindow.Load()
+	var batch *historySyncBatch
+	if window != nil {
+		batch = window.acquire(ctx)
+		if batch == nil {
+			return
+		}
+		defer batch.release()
+		downloadCtx, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(window.ctx, cancel)
+		defer cancel()
+		defer stop()
+		ctx = downloadCtx
+	}
+	blob, err := cli.downloadHistorySync(ctx, notif, false, batch)
+	if err != nil {
+		cli.Log.Errorf("Failed to download history sync: %v", err)
+		return
+	}
+	event := &events.HistorySync{Data: blob, Notification: notif}
+	if batch != nil {
+		if window.ctx.Err() != nil {
+			return
+		}
+		window.dispatch(cli, event, batch)
+	} else {
+		cli.dispatchEvent(event)
+	}
+	if err = cli.DeleteMedia(ctx, MediaHistory, notif.GetDirectPath(), notif.GetFileEncSHA256(), notif.GetEncHandle()); err != nil {
+		cli.Log.Warnf("Failed to delete history sync media from server: %v", err)
 	}
 }
 
@@ -898,6 +929,10 @@ func (cli *Client) SendHistorySyncServerErrorReceipt(ctx context.Context, msgID 
 // You only need to call this manually if you set [Client.ManualHistorySyncDownload] to true.
 // By default, whatsmeow will call this automatically and dispatch an [events.HistorySync] with the parsed data.
 func (cli *Client) DownloadHistorySync(ctx context.Context, notif *waE2E.HistorySyncNotification, synchronousStorage bool) (*waHistorySync.HistorySync, error) {
+	return cli.downloadHistorySync(ctx, notif, synchronousStorage, nil)
+}
+
+func (cli *Client) downloadHistorySync(ctx context.Context, notif *waE2E.HistorySyncNotification, synchronousStorage bool, batch *historySyncBatch) (*waHistorySync.HistorySync, error) {
 	var data []byte
 	var err error
 	if notif.InitialHistBootstrapInlinePayload != nil {
@@ -914,16 +949,6 @@ func (cli *Client) DownloadHistorySync(ctx context.Context, notif *waE2E.History
 		return nil, fmt.Errorf("failed to unmarshal: %w", err)
 	}
 	cli.Log.Debugf("Received history sync (type %s, chunk %d, progress %d)", historySync.GetSyncType(), historySync.GetChunkOrder(), historySync.GetProgress())
-	// Temporary diagnostics: preserve the full decrypted, compressed payload,
-	// including fields that the current protobuf definitions do not recognize.
-	cli.Log.Debugf("HISTORY_SYNC_ZLIB type=%s chunk=%d bytes=%d hex=%x",
-		notif.GetSyncType(), notif.GetChunkOrder(), len(data), data)
-	if dump, dumpErr := protojson.Marshal(&historySync); dumpErr != nil {
-		cli.Log.Warnf("Failed to marshal history sync dump: %v", dumpErr)
-	} else {
-		cli.Log.Debugf("HISTORY_SYNC_DATA type=%s chunk=%d progress=%d json=%s",
-			historySync.GetSyncType(), historySync.GetChunkOrder(), historySync.GetProgress(), dump)
-	}
 	doStorage := func(ctx context.Context) {
 		if err := cli.storeNCTSalt(ctx, historySync.GetNctSalt()); err != nil {
 			cli.Log.Warnf("Failed to store NCT salt from history sync: %v", err)
@@ -945,6 +970,12 @@ func (cli *Client) DownloadHistorySync(ctx context.Context, notif *waE2E.History
 	}
 	if synchronousStorage {
 		doStorage(ctx)
+	} else if batch != nil {
+		batch.refs.Add(1)
+		go func() {
+			defer batch.release()
+			doStorage(context.WithoutCancel(ctx))
+		}()
 	} else {
 		go doStorage(context.WithoutCancel(ctx))
 	}
@@ -1096,7 +1127,11 @@ func (cli *Client) handleProtocolMessage(ctx context.Context, info *types.Messag
 
 	if protoMsg.GetHistorySyncNotification() != nil {
 		if !cli.ManualHistorySyncDownload {
-			cli.historySyncNotifications <- protoMsg.HistorySyncNotification
+			select {
+			case <-cli.historySyncDone():
+				return false
+			case cli.historySyncNotifications <- protoMsg.HistorySyncNotification:
+			}
 			if cli.historySyncHandlerStarted.CompareAndSwap(false, true) {
 				go cli.handleHistorySyncNotificationLoop()
 			}

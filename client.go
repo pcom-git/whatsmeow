@@ -118,6 +118,7 @@ type Client struct {
 
 	historySyncNotifications        chan *waE2E.HistorySyncNotification
 	historySyncHandlerStarted       atomic.Bool
+	historySyncWindow               atomic.Pointer[historySyncWindow]
 	ManualHistorySyncDownload       bool
 	DisableManualHistorySyncReceipt bool
 
