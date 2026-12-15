@@ -664,6 +664,9 @@ func (cli *Client) GetBotProfiles(ctx context.Context, botInfo []types.BotListIn
 
 func (cli *Client) parseBusinessProfile(node *waBinary.Node) (*types.BusinessProfile, error) {
 	profileNode := node.GetChildByTag("profile")
+	if profileNode.Tag != "profile" {
+		return nil, ErrBusinessProfileNotFound
+	}
 	jid, ok := profileNode.AttrGetter().GetJID("jid", true)
 	if !ok {
 		return nil, errors.New("missing jid in business profile")
@@ -672,6 +675,7 @@ func (cli *Client) parseBusinessProfile(node *waBinary.Node) (*types.BusinessPro
 	email, _ := profileNode.GetChildByTag("email").Content.([]byte)
 	businessHour := profileNode.GetChildByTag("business_hours")
 	businessHourTimezone := businessHour.AttrGetter().String("timezone")
+	businessHoursNote, _ := businessHour.GetChildByTag("business_hours_note").Content.([]byte)
 	businessHoursConfigs := businessHour.GetChildren()
 	businessHours := make([]types.BusinessHoursConfig, 0)
 	for _, config := range businessHoursConfigs {
@@ -709,14 +713,18 @@ func (cli *Client) parseBusinessProfile(node *waBinary.Node) (*types.BusinessPro
 		profileOptions[option.Tag] = string(optValueBytes)
 		// TODO parse bot_fields
 	}
+	identityInfo := profileNode.GetChildByTag("biz_identity_info")
 	return &types.BusinessProfile{
 		JID:                   jid,
+		VersionTag:            profileNode.AttrGetter().String("tag"),
+		BusinessIdentityName:  identityInfo.AttrGetter().OptionalString("display_name"),
 		Email:                 string(email),
 		Address:               string(address),
 		Categories:            categories,
 		ProfileOptions:        profileOptions,
 		BusinessHoursTimeZone: businessHourTimezone,
 		BusinessHours:         businessHours,
+		BusinessHoursNote:     string(businessHoursNote),
 	}, nil
 }
 
