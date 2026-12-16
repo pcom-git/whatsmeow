@@ -317,6 +317,12 @@ type LabelStore interface {
 	GetLabelMembers(ctx context.Context, labelID string, options LabelMemberListPageOptions) (LabelMemberListPage, error)
 }
 
+// FavoriteMemberStore can report committed changes while replacing a favorites snapshot.
+// Label stores without this optional capability still receive the full snapshot.
+type FavoriteMemberStore interface {
+	ReplaceFavoriteMembersWithChanges(ctx context.Context, members []types.JID, ts time.Time, fromFullSync bool) ([]LabelMemberInfo, error)
+}
+
 func LabelChatTypeForJID(jid types.JID) string {
 	switch jid.Server {
 	case types.GroupServer:

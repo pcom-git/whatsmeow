@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -607,17 +608,41 @@ func (cli *Client) dispatchAppState(ctx context.Context, name appstate.WAPatchNa
 		}
 	case appstate.IndexFavorites:
 		act := mutation.Action.GetFavoritesAction()
-		if cli.Store.Labels != nil {
-			favorites := act.GetFavorites()
-			members := make([]types.JID, 0, len(favorites))
-			for _, favorite := range favorites {
-				jid, err := types.ParseJID(favorite.GetID())
-				if err != nil {
-					cli.Log.Warnf("Failed to parse favorites JID %q for label store: %v", favorite.GetID(), err)
-					continue
-				}
-				members = append(members, jid)
+		if cli.Store.Labels == nil || act == nil || len(mutation.Index) != 1 || name != appstate.WAPatchRegularHigh {
+			return
+		}
+		if stamp := mutation.Action.GetTimestamp(); stamp <= 0 {
+			cli.Log.Warnf("Ignoring favorites snapshot without a timestamp")
+			return
+		} else if stamp >= 1_000_000_000 && stamp < 10_000_000_000 {
+			// Older clients can supply seconds instead of milliseconds.
+			ts = time.Unix(stamp, 0)
+		}
+		members := make([]types.JID, 0, len(act.GetFavorites()))
+		for _, favorite := range act.GetFavorites() {
+			id := favorite.GetID()
+			jid, err := types.ParseJID(id)
+			if err != nil || jid.User == "" || strings.Count(id, "@") != 1 || store.LabelChatTypeForJID(jid) == store.LabelChatTypeUnknown {
+				// A partial snapshot would turn malformed entries into removals.
+				cli.Log.Warnf("Ignoring favorites snapshot with an invalid chat JID")
+				return
 			}
+			members = append(members, jid.ToNonAD())
+		}
+		if labels, ok := cli.Store.Labels.(store.FavoriteMemberStore); ok && !fullSync {
+			var changes []store.LabelMemberInfo
+			changes, storeUpdateError = labels.ReplaceFavoriteMembersWithChanges(ctx, members, ts, fullSync)
+			if storeUpdateError == nil && len(changes) > 0 {
+				batch := &events.FavoritesChanged{Changes: make([]events.LabelAssociationChat, 0, len(changes))}
+				for _, change := range changes {
+					batch.Changes = append(batch.Changes, events.LabelAssociationChat{
+						JID: change.ChatJID, Timestamp: ts, LabelID: change.LabelID,
+						Action: &waSyncAction.LabelAssociationAction{Labeled: proto.Bool(change.Labeled)},
+					})
+				}
+				eventToDispatch = batch
+			}
+		} else {
 			storeUpdateError = cli.Store.Labels.ReplaceFavoriteMembers(ctx, members, ts, fullSync)
 		}
 	case appstate.IndexWasaRootSecretAction:

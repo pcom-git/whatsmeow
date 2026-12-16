@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 const pendingFavoritesLabelID = "__wm_pending_favorites__"
 
 var _ store.LabelStore = (*SQLStore)(nil)
+var _ store.FavoriteMemberStore = (*SQLStore)(nil)
 
 const (
 	upsertLabelQuery = `
@@ -241,8 +243,44 @@ func (s *SQLStore) putLabelMember(ctx context.Context, member store.LabelMemberI
 }
 
 func (s *SQLStore) ReplaceFavoriteMembers(ctx context.Context, members []types.JID, ts time.Time, fromFullSync bool) error {
+	_, err := s.ReplaceFavoriteMembersWithChanges(ctx, members, ts, fromFullSync)
+	return err
+}
+
+// Compare the same local identities on both sides of the write, without changing
+// the stored JIDs. Removed rows retain the last snapshot time even after a clear.
+func (s *SQLStore) favoriteMembers(ctx context.Context, labelID string) (map[types.JID]bool, int64, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT COALESCE(m.lid || '@lid', lm.chat_jid), lm.labeled, lm.last_event_time
+		FROM whatsmeow_label_members lm
+		LEFT JOIN whatsmeow_lid_map m ON m.pn = REPLACE(lm.chat_jid, '@s.whatsapp.net', '')
+		WHERE lm.our_jid=$1 AND lm.label_id=$2 AND lm.source=$3
+	`, s.JID, labelID, store.LabelSourceFavorites)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	active := make(map[types.JID]bool)
+	var latest int64
+	for rows.Next() {
+		var jid types.JID
+		var labeled bool
+		var lastEvent int64
+		if err = rows.Scan(&jid, &labeled, &lastEvent); err != nil {
+			return nil, 0, err
+		}
+		latest = max(latest, lastEvent)
+		if labeled {
+			active[jid.ToNonAD()] = true
+		}
+	}
+	return active, latest, rows.Err()
+}
+
+func (s *SQLStore) ReplaceFavoriteMembersWithChanges(ctx context.Context, members []types.JID, ts time.Time, fromFullSync bool) ([]store.LabelMemberInfo, error) {
 	eventTS := labelEventUnixMilli(ts)
-	return s.db.DoTxn(ctx, nil, func(ctx context.Context) error {
+	var changes []store.LabelMemberInfo
+	err := s.db.DoTxn(ctx, nil, func(ctx context.Context) error {
 		labelID, err := s.getActiveFavoritesLabelID(ctx)
 		if err != nil {
 			return err
@@ -254,6 +292,14 @@ func (s *SQLStore) ReplaceFavoriteMembers(ctx context.Context, members []types.J
 			}
 		}
 
+		before, latest, err := s.favoriteMembers(ctx, labelID)
+		if err != nil {
+			return err
+		}
+		// Per-row conflict checks alone let an older snapshot insert unseen members.
+		if eventTS < latest {
+			return nil
+		}
 		if _, err = s.db.Exec(ctx, markOldFavoriteMembersQuery,
 			s.JID,
 			labelID,
@@ -288,8 +334,36 @@ func (s *SQLStore) ReplaceFavoriteMembers(ctx context.Context, members []types.J
 				return err
 			}
 		}
+		if fromFullSync || labelID == pendingFavoritesLabelID {
+			return nil
+		}
+		// Use the actual result, as a newer label association can reject an upsert.
+		after, _, err := s.favoriteMembers(ctx, labelID)
+		if err != nil {
+			return err
+		}
+		for jid := range before {
+			if !after[jid] {
+				after[jid] = false
+			}
+		}
+		for jid, labeled := range after {
+			if before[jid] != labeled {
+				changes = append(changes, store.LabelMemberInfo{
+					LabelID: labelID, ChatJID: jid, ChatType: store.LabelChatTypeForJID(jid),
+					Labeled: labeled, Source: store.LabelSourceFavorites, LastEventTime: ts,
+				})
+			}
+		}
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(changes, func(a, b store.LabelMemberInfo) int {
+		return strings.Compare(a.ChatJID.String(), b.ChatJID.String())
+	})
+	return changes, nil
 }
 
 func (s *SQLStore) getActiveFavoritesLabelID(ctx context.Context) (string, error) {

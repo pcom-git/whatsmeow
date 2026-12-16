@@ -166,6 +166,17 @@ type LabelAssociationChat struct {
 	FromFullSync bool                                 // Whether the action is emitted because of a fullSync
 }
 
+// FavoritesChanged contains the membership changes from one incremental favorites snapshot.
+// Full syncs and changes to the order of favorites do not produce this event.
+type FavoritesChanged struct {
+	Changes []LabelAssociationChat
+}
+
+// FavoriteLabelChanges exposes the batch using the existing chat label event format.
+func (evt *FavoritesChanged) FavoriteLabelChanges() []LabelAssociationChat {
+	return evt.Changes
+}
+
 // LabelAssociationMessage is emitted when a message is labeled or unlabeled from any device.
 type LabelAssociationMessage struct {
 	JID       types.JID // The chat which was labeled or unlabeled.
