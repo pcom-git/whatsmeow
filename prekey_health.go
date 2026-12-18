@@ -80,7 +80,7 @@ func (cli *Client) ensureServerPreKeysWith(ctx context.Context, onFailure bool, 
 	if time.Since(cli.lastPreKeyCheck) < interval && (cli.preKeyCheckOnFailure || !onFailure) && !(pending && !onFailure) {
 		return cli.preKeyCheckErr
 	}
-	err := cli.checkAndSyncPreKeys(checkCtx, query)
+	err := cli.checkAndSyncPreKeys(checkCtx, query, onFailure)
 	cli.lastPreKeyCheck = time.Now()
 	cli.preKeyCheckErr = err
 	cli.preKeyCheckOnFailure = onFailure
@@ -289,7 +289,7 @@ func (cli *Client) preKeyDigestProblem(ctx context.Context, digest *serverPreKey
 	return "", nil
 }
 
-func (cli *Client) checkAndSyncPreKeys(ctx context.Context, query preKeyQuery) error {
+func (cli *Client) checkAndSyncPreKeys(ctx context.Context, query preKeyQuery, onFailure bool) error {
 	if err := validateLocalPreKeys(cli.Store); err != nil {
 		return err
 	}
@@ -297,6 +297,8 @@ func (cli *Client) checkAndSyncPreKeys(ctx context.Context, query preKeyQuery) e
 		return err
 	}
 	defer cli.uploadPreKeysLock.Unlock()
+	// Only a newly paired device's first login inventory can use the initial bundle.
+	initial := cli.initialPreKeysPending && !onFailure && cli.lastPreKeyUpload.IsZero()
 	connection := cli.preKeySocket()
 	digest, err := getServerPreKeyDigest(ctx, query)
 	if err != nil {
@@ -311,9 +313,11 @@ func (cli *Client) checkAndSyncPreKeys(ctx context.Context, query preKeyQuery) e
 		if localErr != nil {
 			return fmt.Errorf("%w (local count fallback failed: %v)", err, localErr)
 		}
+		cli.initialPreKeysPending = false
 		if count < MinPreKeyCount || localCount < MinPreKeyCount {
 			cli.preKeyReplenishPending = true
-			if uploadErr := cli.uploadPreKeysLocked(ctx, false, true, query); uploadErr != nil {
+			initialUpload := initial && count == 0 && localCount == 0
+			if uploadErr := cli.uploadPreKeysLocked(ctx, initialUpload, true, query); uploadErr != nil {
 				return fmt.Errorf("%w (fallback upload failed: %v)", err, uploadErr)
 			}
 			count, countErr = getServerPreKeyCount(ctx, query)
@@ -324,11 +328,14 @@ func (cli *Client) checkAndSyncPreKeys(ctx context.Context, query preKeyQuery) e
 		cli.preKeyReplenishPending = false
 		return err
 	}
+	cli.initialPreKeysPending = false
 	problem, err := cli.preKeyDigestProblem(ctx, digest)
 	if err != nil {
 		return err
 	}
 	if problem != "" {
+		// Even if the second digest is empty, this is a reconciliation.
+		initial = false
 		// A concurrent decryption may just have consumed a key in the first
 		// snapshot. Require a fresh, valid snapshot before resetting anything.
 		digest, err = getServerPreKeyDigest(ctx, query)
@@ -349,9 +356,17 @@ func (cli *Client) checkAndSyncPreKeys(ctx context.Context, query preKeyQuery) e
 		}
 	}
 	cli.observePreKeyPrune(ctx, connection, digest.PreKeyIDs)
+	initialUpload := false
+	if initial && len(digest.PreKeyIDs) == 0 {
+		localCount, err := cli.Store.PreKeys.UploadedPreKeyCount(ctx)
+		if err != nil {
+			cli.Log.Warnf("Initial prekey count unavailable, using regular batch: %v", err)
+		}
+		initialUpload = err == nil && localCount == 0
+	}
 	if len(digest.PreKeyIDs) < MinPreKeyCount {
 		cli.preKeyReplenishPending = true
-		if err = cli.uploadPreKeysLocked(ctx, false, true, query); err != nil {
+		if err = cli.uploadPreKeysLocked(ctx, initialUpload, true, query); err != nil {
 			return err
 		}
 		if err = cli.verifyServerPreKeys(ctx, query); err != nil {

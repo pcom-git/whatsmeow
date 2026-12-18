@@ -126,6 +126,7 @@ type Client struct {
 	lastPreKeyUpload       time.Time
 	PreKeysUploaded        *exsync.Event
 	preKeyHealthLock       preKeyMutex
+	initialPreKeysPending  bool // guarded by preKeyHealthLock
 	lastPreKeyCheck        time.Time
 	preKeyCheckErr         error
 	preKeyCheckOnFailure   bool
@@ -356,6 +357,7 @@ func NewClient(deviceStore *store.Device, log waLog.Logger) *Client {
 		WebSocketHeaders: http.Header{},
 	}
 	cli.paired.Store(deviceStore.ID != nil)
+	cli.initialPreKeysPending = deviceStore.ID == nil
 	cli.nodeHandlers = map[string]nodeHandler{
 		"message":      cli.handleEncryptedMessage,
 		"status":       cli.handleEncryptedMessage,
