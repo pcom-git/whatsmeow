@@ -113,6 +113,7 @@ type Client struct {
 	pendingPhoneRerequestsLock         sync.RWMutex
 
 	appStateProc     *appstate.Processor
+	readOnlyRecovery readOnlyRecoveryRequests
 	appStateSyncLock sync.Mutex
 	appStateBackoff  map[appstate.WAPatchName]time.Time
 
