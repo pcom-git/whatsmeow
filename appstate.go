@@ -116,6 +116,9 @@ func (cli *Client) handleAppStateRecovery(
 	reqID types.MessageID,
 	result []*waE2E.PeerDataOperationRequestResponseMessage_PeerDataOperationResult,
 ) bool {
+	if cli.consumeReadOnlyRecovery(reqID, result) {
+		return true
+	}
 	if len(result) == 0 || result[0].GetSyncdSnapshotFatalRecoveryResponse() == nil {
 		cli.Log.Warnf("No app state recovery data received for %s", reqID)
 		return true
