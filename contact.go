@@ -359,6 +359,9 @@ func parseAddContactUSyncResponse(resp *waBinary.Node) (*waBinary.Node, *waBinar
 		return nil, nil, &ElementMissingError{Tag: "list", In: "response to add contact usync"}
 	}
 	result, _ := usync.GetOptionalChildByTag("result")
+	if err := checkAddContactErrors(usync, list); err != nil {
+		return nil, nil, err
+	}
 	return &list, &result, nil
 }
 
@@ -379,6 +382,9 @@ func parsePhoneContactQueryResponse(list *waBinary.Node, phone string) (addConta
 	contact, ok := user.GetOptionalChildByTag("contact")
 	if !ok {
 		return addContactIdentity{}, &ElementMissingError{Tag: "contact", In: "phone contact query response"}
+	}
+	if err := checkAddContactErrors(user, contact); err != nil {
+		return addContactIdentity{}, err
 	}
 	contactType := contact.AttrGetter().OptionalString("type")
 	if contactType != "in" {
@@ -465,6 +471,9 @@ func parseUsernameContactQueryResponse(list *waBinary.Node, username string) (ad
 		if contactUsername != "" && !strings.EqualFold(contactUsername, username) {
 			continue
 		}
+		if err := checkAddContactErrors(user, contact, user.GetChildByTag("username")); err != nil {
+			return addContactIdentity{}, err
+		}
 		contactType := contact.AttrGetter().OptionalString("type")
 		if contactType != "in" {
 			return addContactIdentity{}, fmt.Errorf("username %s is not an active WhatsApp contact: type=%s", username, contactType)
@@ -519,15 +528,29 @@ func optionalAddContactJID(node *waBinary.Node, key string) types.JID {
 	return types.EmptyJID
 }
 
+func checkAddContactErrors(nodes ...waBinary.Node) error {
+	for _, node := range nodes {
+		if _, ok := node.GetOptionalChildByTag("error"); ok {
+			return fmt.Errorf("add contact usync %s: %w", node.Tag, parseIQError(&node))
+		}
+	}
+	return nil
+}
+
 func requireAddContactIntegrity(result *waBinary.Node) error {
 	if result == nil {
 		return &ElementMissingError{Tag: "contact", In: "add contact usync result"}
 	}
 	contact, ok := result.GetOptionalChildByTag("contact")
+	if err := checkAddContactErrors(*result, contact); err != nil {
+		return err
+	}
 	if !ok {
 		return &ElementMissingError{Tag: "contact", In: "add contact usync result"}
 	}
-	if integrity := contact.AttrGetter().OptionalString("integrity"); integrity != "pass" {
+	// As in WhatsApp Web, timelock alone is not a failed contact delta.
+	// The caller still validates the returned identity before sending AppState.
+	if integrity := contact.AttrGetter().OptionalString("integrity"); integrity != "pass" && integrity != "timelock" {
 		return fmt.Errorf("add contact usync integrity check failed: integrity=%s", integrity)
 	}
 	return nil
