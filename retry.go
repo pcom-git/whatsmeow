@@ -883,7 +883,11 @@ func (cli *Client) sendUnavailableRetryReceipt(ctx context.Context, node *waBina
 	}
 	// The unavailable handler already requests the phone immediately. Do not
 	// schedule another phone request through the normal retry path.
-	return cli.sendRetryReceiptWithCountUsing(ctx, node, info, false, 0, false, send)
+	return cli.sendRetryReceiptAttempt(ctx, node, info, retryReceiptAttempt{
+		send: send, allowDelay: true,
+		retryIfSilent: unavailableType == events.UnavailableTypeUnknown && !info.IsFromMe && !info.IsGroup &&
+			(info.Chat.Server == types.DefaultUserServer || info.Chat.Server == types.HiddenUserServer),
+	})
 }
 
 func (cli *Client) sendRetryReceiptWithCountUsing(ctx context.Context, node *waBinary.Node, info *types.MessageInfo, forceIncludeIdentity bool, failedEncCount int, requestFromPhone bool, send func(context.Context, waBinary.Node) error) error {
@@ -899,6 +903,7 @@ type retryReceiptAttempt struct {
 	requestFromPhone     bool
 	send                 func(context.Context, waBinary.Node) error
 	allowDelay           bool
+	retryIfSilent        bool
 	pending              chan struct{}
 }
 
@@ -973,7 +978,8 @@ func (cli *Client) sendRetryReceiptAttempt(ctx context.Context, node *waBinary.N
 			{Tag: "registration", Content: registrationIDBytes[:]},
 		},
 	}
-	if retryCount > 1 || attempt.forceIncludeIdentity {
+	includeKeys := retryCount > 1 || attempt.forceIncludeIdentity
+	if includeKeys {
 		// Keep a pool rebuild from deleting this private key between generation
 		// and publication in the receipt. Acquire this only after the health
 		// check, which takes the same lock while reconciling or resetting keys.
@@ -1032,7 +1038,10 @@ func (cli *Client) sendRetryReceiptAttempt(ctx context.Context, node *waBinary.N
 		failedEncCount: max(previousState.failedEncCount, attempt.failedEncCount),
 	}
 	cli.messageRetriesLock.Unlock()
-	cli.Log.Debugf("Sent retry receipt for %s/%s from %s with count %d", info.Chat, info.ID, info.Sender, retryCount)
+	cli.Log.Warnf("Sent retry receipt for %s/%s from %s with count %d keys=%t", info.Chat, info.ID, info.Sender, retryCount, includeKeys)
+	if retryCount == 1 && attempt.retryIfSilent {
+		cli.scheduleDelayedRetryReceipt(node, info, retryCount, attempt)
+	}
 	return nil
 }
 
@@ -1046,8 +1055,8 @@ func (cli *Client) retryReceiptAttemptActive(ctx context.Context, key messageRet
 	return !state.resolved && (pending == nil || state.pending == pending), nil
 }
 
-// Only an actual failed delivery arms this timer. A successful timer send does
-// not schedule another attempt by itself; a later failure must request it.
+// Share one timer between duplicate failures and the first unavailable receipt.
+// A timer send never arms another timer.
 func (cli *Client) scheduleDelayedRetryReceipt(node *waBinary.Node, info *types.MessageInfo, previousRetryCount int, attempt retryReceiptAttempt) {
 	key := messageRetryKeyFromInfo(info)
 	cli.messageRetriesLock.Lock()
@@ -1073,6 +1082,7 @@ func (cli *Client) scheduleDelayedRetryReceipt(node *waBinary.Node, info *types.
 	}
 	infoCopy := *info
 	attempt.pending, attempt.allowDelay = state.pending, false
+	cli.Log.Warnf("Scheduled delayed retry for %s/%s from %s after count %d delay=%s", info.Chat, info.ID, info.Sender, previousRetryCount, delay)
 	go cli.waitForDelayedRetryReceipt(nodeCopy, &infoCopy, key, attempt, delay)
 }
 
@@ -1090,9 +1100,11 @@ func (cli *Client) waitForDelayedRetryReceipt(node *waBinary.Node, info *types.M
 	case <-ctx.Done():
 		return
 	case <-attempt.pending:
+		cli.Log.Warnf("Canceled delayed retry for %s/%s from %s", info.Chat, info.ID, info.Sender)
 		return
 	case <-timer.C:
 	}
+	cli.Log.Warnf("Delayed retry due for %s/%s from %s", info.Chat, info.ID, info.Sender)
 	// Resolution or disconnect must also cancel a timer that has already entered
 	// a potentially slow health check or frame send.
 	done := make(chan struct{})
