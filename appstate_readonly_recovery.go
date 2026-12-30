@@ -17,11 +17,23 @@ import (
 
 type recoverySnapshotResponse = waE2E.PeerDataOperationRequestResponseMessage_PeerDataOperationResult_SyncDSnapshotFatalRecoveryResponse
 
-// A per-client ID namespace lets late and duplicate read-only responses remain
-// read-only after their waiter has gone, without retaining unbounded tombstones.
+// AppStateRecoverySnapshot is emitted for a newly matched read-only recovery
+// response. Snapshot must be validated by the consumer before use. Client ties
+// the response to the exact client that issued the request.
+type AppStateRecoverySnapshot struct {
+	Client     *Client
+	Account    string
+	RequestID  types.MessageID
+	Snapshot   *recoverySnapshotResponse
+	ReceivedAt time.Time
+}
+
+// A per-client ID namespace keeps late and duplicate replies read-only after
+// their waiter is gone, without retaining unbounded tombstones.
 type readOnlyRecoveryRequests struct {
 	mu             sync.Mutex
 	prefix         string
+	account        string
 	sequence       uint64
 	waiters        map[types.MessageID]chan *recoverySnapshotResponse
 	latest         *recoverySnapshotResponse
@@ -51,6 +63,14 @@ func (cli *Client) requestReadOnlyRecovery(ctx context.Context, send func(contex
 	}
 	r := &cli.readOnlyRecovery
 	r.mu.Lock()
+	if cli.Store != nil && cli.Store.ID != nil {
+		account := cli.Store.ID.String()
+		if r.account != "" && r.account != account {
+			r.mu.Unlock()
+			return nil, errors.New("read-only recovery client account changed")
+		}
+		r.account = account
+	}
 	// A phone may answer after the HTTP caller has timed out. Keep at most one
 	// bounded, recent response for the next read, never install it automatically.
 	if r.latest != nil && time.Since(r.latestAt) < 30*time.Minute {
@@ -75,8 +95,17 @@ func (cli *Client) requestReadOnlyRecovery(ctx context.Context, send func(contex
 	r.waiters[id] = ch
 	r.mu.Unlock()
 	defer func() { r.mu.Lock(); delete(r.waiters, id); r.mu.Unlock() }()
+	if cli.Log != nil {
+		cli.Log.Infof("ReadOnlyRecovery request_id=%s stage=send", id)
+	}
 	if err := send(ctx, id); err != nil {
+		if cli.Log != nil {
+			cli.Log.Warnf("ReadOnlyRecovery request_id=%s stage=send_failed error=%v", id, err)
+		}
 		return nil, err
+	}
+	if cli.Log != nil {
+		cli.Log.Infof("ReadOnlyRecovery request_id=%s stage=server_ack", id)
 	}
 	select {
 	case result := <-ch:
@@ -93,6 +122,9 @@ func (cli *Client) requestReadOnlyRecovery(ctx context.Context, send func(contex
 		r.mu.Unlock()
 		return result, nil
 	case <-ctx.Done():
+		if cli.Log != nil {
+			cli.Log.Infof("ReadOnlyRecovery request_id=%s stage=wait_ended error=%v", id, ctx.Err())
+		}
 		return nil, ctx.Err()
 	}
 }
@@ -102,7 +134,16 @@ func (cli *Client) requestReadOnlyRecovery(ctx context.Context, send func(contex
 func (cli *Client) consumeReadOnlyRecovery(id types.MessageID, results []*waE2E.PeerDataOperationRequestResponseMessage_PeerDataOperationResult) bool {
 	r := &cli.readOnlyRecovery
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	var event *AppStateRecoverySnapshot
+	defer func() {
+		r.mu.Unlock()
+		if event != nil {
+			if cli.Log != nil {
+				cli.Log.Infof("ReadOnlyRecovery request_id=%s stage=received bytes=%d", id, len(event.Snapshot.GetCollectionSnapshot()))
+			}
+			cli.dispatchEvent(event)
+		}
+	}()
 	if r.prefix == "" || len(id) != 22 || !strings.HasPrefix(id, r.prefix) {
 		return false
 	}
@@ -118,6 +159,7 @@ func (cli *Client) consumeReadOnlyRecovery(id types.MessageID, results []*waE2E.
 		r.latest = result
 		r.latestSequence = seq
 		r.latestAt = time.Now()
+		event = &AppStateRecoverySnapshot{Client: cli, Account: r.account, RequestID: id, Snapshot: proto.Clone(result).(*recoverySnapshotResponse), ReceivedAt: r.latestAt}
 	}
 	if ch := r.waiters[id]; ch != nil {
 		select {
